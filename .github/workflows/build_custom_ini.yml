@@ -1,1 +1,81 @@
+name: Build Custom OpenClash INI
 
+on:
+  schedule:
+    # 每天北京时间 04:00 自动从上游拉取最新模板重新生成
+    - cron: '0 20 * * *'
+  push:
+    # 每次修改你的规则或分组，立即自动重新生成
+    paths:
+      - 'my_custom/rules.ini'
+      - 'my_custom/groups.ini'
+      - '.github/workflows/build_custom_ini.yml'
+  workflow_dispatch: # 允许在 Actions 页面手动点按钮立即运行
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Fetch upstream and inject custom rules & groups
+        run: |
+          python3 - << 'EOF'
+          import pathlib, urllib.request
+
+          TEMPLATES = [
+              "Custom_Clash_Full.ini",
+          ]
+
+          UPSTREAM_RAW = "https://raw.githubusercontent.com/Aethersailor/Custom_OpenClash_Rules/main/cfg/"
+          rules_text = pathlib.Path("my_custom/rules.ini").read_text(encoding="utf-8").strip()
+          groups_text = pathlib.Path("my_custom/groups.ini").read_text(encoding="utf-8").strip()
+
+          out_dir = pathlib.Path("my_custom/out")
+          out_dir.mkdir(parents=True, exist_ok=True)
+
+          for name in TEMPLATES:
+              src = urllib.request.urlopen(UPSTREAM_RAW + name).read().decode("utf-8")
+              lines = src.splitlines()
+
+              # 1. 插在「;本项目收录的代理规则」之前（即本地直连 + 项目收录直连规则之后）
+              #    兜底：若上游改了注释，则插在第一条「ruleset=🚀 手动选择,」之前
+              if rules_text:
+                  rule_idx = next(
+                      (i for i, l in enumerate(lines) if l.strip().startswith(";本项目收录的代理规则")),
+                      None,
+                  )
+                  if rule_idx is None:
+                      rule_idx = next(
+                          (i for i, l in enumerate(lines) if l.strip().startswith("ruleset=🚀 手动选择,")),
+                          None,
+                      )
+                  if rule_idx is None:
+                      raise RuntimeError(f"未在 {name} 中找到代理规则插入位置")
+                  lines.insert(rule_idx, rules_text)
+
+              # 2. 将自定义分组插在「♻️ 自动选择」后面（想放末尾把 group_indices[1] 改成 group_indices[-1]）
+              if groups_text:
+                  group_indices = [i for i, l in enumerate(lines) if l.strip().startswith("custom_proxy_group=")]
+                  if len(group_indices) < 2:
+                      raise RuntimeError(f"未在 {name} 中找到足够的 custom_proxy_group=")
+                  lines.insert(group_indices[1] + 1, groups_text)
+
+              (out_dir / name).write_text("\n".join(lines) + "\n", encoding="utf-8")
+          EOF
+
+      - name: Commit and push generated files
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add my_custom/out/
+          if git diff --staged --quiet; then
+            echo "No changes to commit."
+          else
+            git commit -m "chore: update generated Custom_Clash_Full.ini"
+            git push
+          fi
